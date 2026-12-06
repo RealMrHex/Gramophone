@@ -172,10 +172,13 @@ onBeforeUnmount(() => { off?.(); hop?.remove() })
    symmetric so the line stays centred */
 .row { padding: 1.7em 0; }
 .row.cur .inner { transform: translateX(calc(var(--sx, 0px) * -1)) scale(calc(1 + var(--hk, 0) * 0.05)); }
-/* phones: one cheap mask (right edge); the band's top/bottom rows already fade out by opacity */
-.lanes.mobile {
-  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent);
-  mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent);
+/* phones: no mask on the lanes. A mask over a box whose content changes every frame makes the phone draw the whole
+   box offscreen and mask it again, every frame (a large share of the GPU while playing). The lanes reach the screen's
+   right edge over the plain page background, so a background-coloured fade on top looks the same. */
+.lanes.mobile { -webkit-mask-image: none; mask-image: none; }
+.lanes.mobile::after {
+  content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: 36px; z-index: 6; pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--bg));
 }
 .lanes.mobile .row { transition: transform .75s cubic-bezier(.2, .8, .2, 1), opacity .75s; }
 .lanes.mobile .tag { font-size: .5em; }

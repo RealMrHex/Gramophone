@@ -90,10 +90,14 @@ onMounted(() => {
 })
 onBeforeUnmount(() => off?.())
 // ── phones: the whole sidebar is a bottom sheet; collapsed it is a mini player ──
-const sheet = ref(false), sheetDy = ref(0), closeBtn = ref<HTMLElement>()
+const sheet = ref(false), sheetDragging = ref(false), closeBtn = ref<HTMLElement>()
 watch(() => layout.mobile, m => { if (!m) setSheet(false) })
-// tell the stage when it's hidden behind the open sheet (it pauses its drawing)
-watch([sheet, () => layout.mobile, sheetDy], ([o, m, dy]) => { layout.covered = !!(o && m && dy === 0) }, { immediate: true })
+// tell the stage when it's hidden behind the open sheet, or a settings / link sheet (the record slows to ~40 fps, the
+// lanes / visualizer under it pause). Also while the sheet is dragged: the finger gets the main thread, so the sheet
+// keeps up with it at the screen's full rate.
+watch([sheet, () => layout.mobile, sheetDragging, () => ui.settings, () => ui.linkDialog], ([o, m, dr, s, l]) => {
+  layout.covered = !!(m && (o || dr || s || l))
+}, { immediate: true })
 /** open/close; on phones an open sheet owns a history entry, so the system back gesture closes it */
 function setSheet(open: boolean, fromHistory = false, viaKeyboard = false) {
   if (open === sheet.value) return
@@ -120,19 +124,28 @@ function gDown(e: PointerEvent) {
   gy = e.clientY; gdy = 0; gt = e.timeStamp; gv = 0
   ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
 }
+// The finger moves the sheet by writing its transform directly: nothing reactive changes per move (that used to run
+// Vue's watchers and a full style pass on every pointer event). Only the start and the end of a drag are reactive.
 function gMove(e: PointerEvent) {
   if (gy < 0) return
   const d = e.clientY - gy, dt = Math.max(1, e.timeStamp - gt)
   gv = gv * 0.6 + ((d - gdy) / dt) * 0.4; gdy = d; gt = e.timeStamp
-  sheetDy.value = sheet.value ? Math.max(0, d) : Math.min(0, d)
+  const dy = sheet.value ? Math.max(0, d) : Math.min(0, d)
+  if (dy !== 0 && !sheetDragging.value) sheetDragging.value = true
+  if (sheetDragging.value && sideEl.value) sideEl.value.style.transform = `translateY(${sheetRest() + dy}px)`
 }
 function gUp() {
   if (gy < 0) return
-  const d = gdy; gy = -1; sheetDy.value = 0
+  const d = gdy; gy = -1
   // a tap opens the closed sheet; on the open sheet only ⌄ / the handle close it (taps on the header text do nothing)
   if (Math.abs(d) < 8) { if (!sheet.value || gOnHandle) setSheet(!sheet.value) }
   else if (gv < -0.45 || d < -60) setSheet(true)
   else if (gv > 0.45 || d > 60) setSheet(false)
+  if (sheetDragging.value) {
+    sheetDragging.value = false
+    // glide from where the finger left it to where it rests (the transition is back on once .dragging is gone)
+    applySheetStyle(sheetStyle.value, sideEl.value, true)
+  }
 }
 /** phones, first run: no songs at all yet — the onboarding card is the whole screen, the mini player waits */
 const libraryEmpty = computed(() => layout.mobile && !current.value && !Object.keys(lib.tracks).length)
@@ -142,12 +155,44 @@ const libraryEmpty = computed(() => layout.mobile && !current.value && !Object.k
  */
 const docked = computed(() => layout.mobile && !settings.analysis && !libraryEmpty.value)
 watch(docked, d => { if (d) { setSheet(false); layout.covered = false } })
-const sheetStyle = computed(() => {
+const sheetH = () => Math.round(Math.min(layout.H - layout.safeTop - 56, layout.H * 0.88))
+/** the sheet's resting offset: 0 open, down to the mini player closed */
+const sheetRest = () => sheet.value ? 0 : sheetH() - layout.peek - layout.safeBottom
+const sheetStyle = computed((): Record<string, string> => {
   if (docked.value) return { top: Math.round(layout.lanesTop - 6) + 'px', height: 'auto', transform: 'none' }
   if (!layout.mobile) return { width: layout.side + 'px' }
-  const h = Math.round(Math.min(layout.H - layout.safeTop - 56, layout.H * 0.88)), closed = h - layout.peek - layout.safeBottom
-  return { height: h + 'px', transform: `translateY(${(sheet.value ? 0 : closed) + sheetDy.value}px)` }
+  return { height: sheetH() + 'px', transform: `translateY(${sheetRest()}px)` }
 })
+/**
+ * The sheet's size / position go straight onto the element instead of through the template: bound there, every
+ * finger move of a drag re-rendered the whole sidebar (every row of the list) just to move it.
+ */
+const sideEl = ref<HTMLElement>()
+let styled: string[] = []
+function applySheetStyle(st: Record<string, string>, el: HTMLElement | undefined, force = false) {
+  if (!el) return
+  // mid-drag the finger owns the transform; the end of the drag puts it back (force)
+  if (sheetDragging.value && !force) st = { ...st, transform: el.style.transform }
+  for (const k of styled) if (!(k in st)) el.style.removeProperty(k)
+  Object.assign(el.style, st)
+  styled = Object.keys(st)
+}
+watch([sheetStyle, sideEl], ([st, el]) => applySheetStyle(st, el), { immediate: true, flush: 'sync' })
+/**
+ * The closed sheet's body is inert (not focusable / clickable behind the mini player). Switching that restyles every
+ * element of the list (~5–7 ms on a mid-range phone), so it doesn't happen in the frame that starts the slide: on
+ * open it lifts a couple of frames in (the slide is already running on the compositor), on close once it's down.
+ */
+const bodyInert = ref(true)
+let inertT = 0
+watch([sheet, docked, () => layout.mobile], ([o, d, m]) => {
+  clearTimeout(inertT)
+  const want = m && !o && !d
+  if (want === bodyInert.value) return
+  if (!want) requestAnimationFrame(() => requestAnimationFrame(() => { if (sheet.value || docked.value || !layout.mobile) bodyInert.value = false }))
+  else inertT = window.setTimeout(() => { if (layout.mobile && !sheet.value && !docked.value) bodyInert.value = true }, 480)
+}, { immediate: true })
+onBeforeUnmount(() => clearTimeout(inertT))
 // open sheet: divider under the header once the body scrolls
 const bodyEl = ref<HTMLElement>(), bodyScrolled = ref(false)
 const onBodyScroll = () => { bodyScrolled.value = (bodyEl.value?.scrollTop ?? 0) > 4; queueRange() }
@@ -211,9 +256,17 @@ const rows = computed(() => {
 })
 
 // ── virtual list: only the rows on screen (+ a margin) are in the DOM, so 2,000 songs scroll like 20 ──
+// Each row is v-memo'd on exactly what it shows: when the window moves (or anything else re-renders the sidebar) the
+// rows already on screen are skipped and only the ones coming in get built — a full re-render of the band took
+// 45–60 ms on a mid-range phone, long enough for a fling to run past it into empty space.
 const listEl = ref<HTMLElement>()
 const ROW_H = computed(() => (layout.mobile ? 64 : 56))
-const OVERSCAN = 8
+/**
+ * rows kept beyond each edge of the screen. The window only moves when the screen gets within KEEP rows of its edge,
+ * then re-centres with the full margin: a fling (which the compositor scrolls ahead of JS) has a screen or more of
+ * real rows to run into, and Vue re-renders the list a few times per screen instead of on every row crossed.
+ */
+const OVERSCAN = 16, KEEP = 5
 const range = ref({ from: 0, to: 40 })
 const scroller = () => (layout.mobile ? bodyEl.value : listEl.value) ?? null
 let rangeRaf = 0
@@ -225,15 +278,18 @@ function measureRange() {
   // inside it); on desktop the list scrolls itself, so its rows start at its own top
   const top = sc === list ? 0 : list.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop
   const y = sc.scrollTop - top, h = sc.clientHeight || 600, n = rows.value.length
-  const from = Math.max(0, Math.floor(y / ROW_H.value) - OVERSCAN)
-  const to = Math.min(n, Math.ceil((y + h) / ROW_H.value) + OVERSCAN)
-  if (from !== range.value.from || to !== range.value.to) range.value = { from, to }
+  const first = Math.floor(y / ROW_H.value), last = Math.ceil((y + h) / ROW_H.value)
+  const r = range.value
+  const covered = first - r.from >= Math.min(KEEP, first) && r.to - last >= Math.min(KEEP, n - last) && r.to <= n
+  if (covered) return
+  const from = Math.max(0, first - OVERSCAN), to = Math.min(n, last + OVERSCAN)
+  if (from !== r.from || to !== r.to) range.value = { from, to }
 }
 const queueRange = () => { if (!rangeRaf) rangeRaf = requestAnimationFrame(measureRange) }
 const shown = computed(() => rows.value.slice(range.value.from, range.value.to))
 const padTop = computed(() => range.value.from * ROW_H.value)
 const padBottom = computed(() => Math.max(0, rows.value.length - range.value.to) * ROW_H.value)
-watch([rows, () => layout.mobile, () => layout.H, sheet, () => settings.analysis], () => nextTick(queueRange), { immediate: true })
+watch([rows, () => layout.mobile, () => layout.H, sheet, docked], () => nextTick(queueRange), { immediate: true })
 let ro: ResizeObserver | null = null
 onMounted(() => {
   ro = new ResizeObserver(queueRange)
@@ -242,7 +298,12 @@ onMounted(() => {
 })
 onBeforeUnmount(() => { ro?.disconnect(); cancelAnimationFrame(rangeRaf) })
 // covers for phone songs load as they come into view
-watch(shown, list => { for (const { t } of list) if (!t.cover) ensureArtwork(t.id) })
+// (the rows further away first: the queue serves the newest request first, so the ones on screen come before them)
+watch([range, rows], ([{ from, to }, all]) => {
+  const AHEAD = 30
+  const want = [...all.slice(Math.max(0, from - AHEAD), from), ...all.slice(to, to + AHEAD), ...all.slice(from, to)]
+  for (const { t } of want) if (!t.cover) ensureArtwork(t.id)
+}, { immediate: true })
 const isPlayingHere = computed(() => lib.playingId === lib.viewId)
 const isCur = (id: number) => id === lib.currentId && isPlayingHere.value
 const pick = (id: number) => { if (!isCur(id)) playTrack(id, lib.viewId, true); else toggle() }
@@ -340,7 +401,7 @@ function rowAct(fn: () => void) { fn(); rowOpen.value = false }
 <template>
   <div v-if="layout.mobile" class="scrim" :class="{ on: sheet }" aria-hidden="true" @click="setSheet(false)" />
   <aside
-    class="side" :class="{ mobile: layout.mobile, open: sheet || docked, docked, dragging: sheetDy !== 0, gone: libraryEmpty }" :style="sheetStyle"
+    ref="sideEl" class="side" :class="{ mobile: layout.mobile, open: sheet || docked, docked, dragging: sheetDragging, gone: libraryEmpty }"
     :aria-hidden="libraryEmpty || undefined" :inert="libraryEmpty || undefined"
     :aria-label="layout.mobile ? 'Player' : undefined"
   >
@@ -391,7 +452,7 @@ function rowAct(fn: () => void) { fn(); rowOpen.value = false }
       </div>
     </div>
 
-    <div ref="bodyEl" class="body" :inert="layout.mobile && !sheet && !docked" @scroll.passive="onBodyScroll">
+    <div ref="bodyEl" class="body" :inert="bodyInert" @scroll.passive="onBodyScroll">
     <!-- ───────── now playing ───────── -->
     <section class="now">
       <button v-if="!layout.mobile" class="gear" title="Settings" aria-label="Settings" @click="ui.settings = true"><Settings2 :size="17" :stroke-width="1.9" /></button>
@@ -405,7 +466,7 @@ function rowAct(fn: () => void) { fn(); rowOpen.value = false }
           <p>{{ current ? current.artist || 'Unknown artist' : 'Add music to get started' }}</p>
           <div class="facts">
             <Transition name="fade" mode="out-in">
-              <span v-if="status.loading" key="l" class="busy"><i class="spin" />{{ status.stage }} · {{ Math.round(status.progress * 100) }}%</span>
+              <span v-if="status.loading || status.analyzing" key="l" class="busy"><i class="spin" />{{ status.stage }} · {{ Math.round(status.progress * 100) }}%</span>
               <span v-else-if="bpm && current" key="f" class="chips"><span class="chip">{{ bpm }} BPM</span><span v-if="keyName" class="chip">{{ keyName }}</span></span>
             </Transition>
           </div>
@@ -506,7 +567,9 @@ function rowAct(fn: () => void) { fn(); rowOpen.value = false }
         <li v-else-if="!rows.length" class="empty"><span>No matches for “{{ query }}”</span></li>
         <li v-if="padTop" class="vpad" :style="{ height: padTop + 'px' }" aria-hidden="true" />
         <li
-          v-for="{ t, i } in shown" :key="t.id" class="row"
+          v-for="{ t, i } in shown" :key="t.id"
+          v-memo="[t.title, t.artist, t.duration, t.coverUrl, t.failed, t.url, i, rows.length, isCur(t.id), isCur(t.id) && playing && !status.loading, dropAt === i || dropAt === rows.length, rowOpen && rowTrack?.id === t.id, liftFrom === i ? liftDy : null, canReorder, layout.mobile]"
+          class="row"
           :class="{ cur: isCur(t.id), failed: !!t.failed, drop: dropAt === i, 'drop-end': dropAt === rows.length && i === rows.length - 1, menu: rowOpen && rowTrack?.id === t.id, lifted: liftFrom === i }"
           :style="liftFrom === i ? { transform: `translateY(${liftDy}px)` } : undefined"
           :data-i="i"
@@ -747,20 +810,27 @@ h1 { margin: 0; font-size: 16.5px; font-weight: 600; letter-spacing: -.01em; col
 .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .chip + .chip::before { content: " · "; }
 
-/* ── phones: bottom sheet ── */
-.scrim { position: fixed; inset: 0; z-index: 6; background: rgba(4, 3, 4, .45); opacity: 0; pointer-events: none; transition: opacity .35s;
-  backdrop-filter: blur(10px) saturate(.9); }
+/* ── phones: bottom sheet ──
+   Everything that moves here animates only transform / opacity, and nothing blurs what's behind it: a backdrop
+   blur over the spinning record, a full-screen blurred scrim, an animated box-shadow / border (each repaints the
+   whole sheet every frame) and the mini card's height (a layout of the sheet every frame) together made opening
+   and closing the sheet drop most frames on a mid-range phone (measured on a Galaxy A54). */
+.scrim { position: fixed; inset: 0; z-index: 6; background: rgba(4, 3, 4, .6); opacity: 0; pointer-events: none; transition: opacity .35s; }
 .scrim.on { opacity: 1; pointer-events: auto; }
 .side.mobile {
   top: auto; left: 0; right: 0; bottom: 0; z-index: 7; padding-top: 0;
-  border-left: 0; border-top: 1px solid rgba(255, 255, 255, .08); border-radius: 24px 24px 0 0;
-  background: none; backdrop-filter: none;
-  box-shadow: 0 -16px 40px rgba(0, 0, 0, .5);
-  transition: transform .44s cubic-bezier(.2, .85, .25, 1), opacity .35s, border-color .3s, box-shadow .3s;
+  border-left: 0; border-radius: 24px 24px 0 0;
+  background: none; backdrop-filter: none; box-shadow: none;
+  transition: transform .44s cubic-bezier(.2, .85, .25, 1), opacity .35s;
 }
-/* the panel itself lives on a layer so it can fade away when the sheet closes */
+/* the panel (with its top edge) and its shadow live on their own layers, so they fade when the sheet closes
+   instead of repainting it */
 .side.mobile::before { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+  border-top: 1px solid rgba(255, 255, 255, .08);
   background: linear-gradient(180deg, rgba(30, 25, 28, .97), rgba(14, 12, 13, .985) 220px); transition: opacity .3s; }
+.side.mobile::after { content: ""; position: absolute; inset: 0; z-index: -2; border-radius: inherit; pointer-events: none;
+  box-shadow: 0 -16px 40px rgba(0, 0, 0, .5); transition: opacity .3s; }
+.side.mobile.docked::after { display: none; }
 .side.mobile.dragging { transition: none; }
 /* docked (analysis off): the player lives in the page under the record — a calm panel, nothing to drag */
 .side.mobile.docked { transition: opacity .35s; border-radius: 26px 26px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, .35); }
@@ -771,8 +841,7 @@ h1 { margin: 0; font-size: 16.5px; font-weight: 600; letter-spacing: -.01em; col
 /* nothing in the library yet: the mini player stays tucked below the screen, then slides up with the first song */
 .side.mobile.gone { transform: translateY(calc(100% + 40px)) !important; opacity: 0; pointer-events: none; }
 /* closed: no panel behind the mini player — the card floats on its own (the panel shows while it is pulled up) */
-.side.mobile:not(.open):not(.dragging) { border-color: transparent; box-shadow: none; }
-.side.mobile:not(.open):not(.dragging)::before { opacity: 0; }
+.side.mobile:not(.open):not(.dragging)::before, .side.mobile:not(.open):not(.dragging)::after { opacity: 0; }
 .side.mobile:not(.open):not(.dragging) .handle i { opacity: 0; }
 
 /* grab zone: handle + (closed) mini player card / (open) header — the whole strip is the drag target */
@@ -785,12 +854,17 @@ h1 { margin: 0; font-size: 16.5px; font-weight: 600; letter-spacing: -.01em; col
 
 /* closed: a floating card with real breathing room above the screen edge */
 .mini { display: flex; align-items: center; gap: 4px; height: 64px; margin: 0 10px 12px; padding: 0 4px 0 8px;
-  /* frosted glass: the stage shows through, blurred (standard property only — the CSS minifier drops it when a
-     -webkit- duplicate is present) */
-  border-radius: 18px; background: rgba(32, 27, 30, .72); backdrop-filter: blur(18px) saturate(1.25);
+  /* a solid tinted card, not frosted glass: a backdrop blur over the record re-blurs that patch of the screen every
+     frame the record turns — about a quarter of a mid-range phone's frame rate on its own */
+  border-radius: 18px; background: rgba(32, 27, 30, .95);
   border: 1px solid rgba(255, 255, 255, .08); box-shadow: 0 14px 34px rgba(0, 0, 0, .5), 0 2px 8px rgba(0, 0, 0, .3);
-  transition: height .34s cubic-bezier(.2, .85, .25, 1), opacity .2s, margin .34s; }
-.side.open .mini { height: 0; margin-bottom: 0; opacity: 0; pointer-events: none; overflow: hidden; border-width: 0; }
+  /* only opacity animates; the height snaps (animating it re-lays out the whole sheet every frame) */
+  transition: opacity .2s; }
+/* phones: the mini player floats over the header's slot (and the top of the closed body, which is invisible), the
+   header is always laid out; opening / closing only cross-fades the two. Collapsing the mini player's height
+   instead re-laid out the whole sheet — every row — in the frame the slide starts (~7–13 ms on a mid-range phone). */
+.side.mobile .mini { position: absolute; left: 0; right: 0; top: 22px; z-index: 1; }
+.side.open .mini { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .2s, visibility 0s .2s; }
 .mcover { position: relative; width: 48px; height: 48px; flex: none; border-radius: 12px; overflow: hidden; display: grid; place-items: center;
   background: linear-gradient(140deg, #3d1f2a, #6b2c45); color: rgba(255, 220, 205, .75); box-shadow: 0 6px 14px rgba(0, 0, 0, .4); }
 .mcover img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
@@ -818,8 +892,8 @@ h1 { margin: 0; font-size: 16.5px; font-weight: 600; letter-spacing: -.01em; col
 .mbtn .nudge { margin-left: 2px; }
 
 /* open: compact header */
-.shead { display: none; align-items: center; gap: 4px; padding: 0 8px 8px; }
-.side.open .shead { display: flex; animation: fadeIn .3s ease-out; }
+.shead { display: flex; align-items: center; gap: 4px; padding: 0 8px 8px; visibility: hidden; opacity: 0; }
+.side.open .shead { visibility: visible; opacity: 1; animation: fadeIn .3s ease-out; }
 .sbtn { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; color: #d8d2d5; flex: none; transition: background .15s; }
 .sbtn:active { background: rgba(255, 255, 255, .08); }
 .from { flex: 1; min-width: 0; text-align: center; display: flex; flex-direction: column; gap: 1px; }

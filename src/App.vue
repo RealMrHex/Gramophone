@@ -10,9 +10,9 @@ import { sampleFrame, settings, tier } from './composables/settings'
 import { shareReport } from './composables/diagnostics'
 import { analysis, active } from './composables/store'
 import { updateLayout } from './composables/layout'
-import { audio, onFrame, seek, startLoop, toggle } from './composables/player'
+import { audio, onFrame, seek, setFrameCap, startLoop, toggle } from './composables/player'
 import { addFiles, addLinks, current, cycleRepeat, next, prev, restoreLibrary, scanPhone, scanState, status, toggleMute, toggleShuffle, ui, viewTracks } from './composables/library'
-import { isNative, musicAccess, openAppSettings, setupNativeChrome } from './composables/native'
+import { calmDisplayWhenIdle, isNative, musicAccess, openAppSettings, setupNativeChrome } from './composables/native'
 import { setupMediaSession } from './composables/mediaSession'
 import { Bug, Link2, Music, RotateCcw, Settings2, Smartphone } from 'lucide-vue-next'
 import { extractUrls } from './composables/links'
@@ -28,7 +28,7 @@ const grainUrl = (() => {
   g.putImageData(img, 0, 0)
   return c.toDataURL('image/png')
 })()
-let grainTick = 0
+let grainT = 0
 const dropping = ref(false)
 
 function jumpLine(dir: number) {
@@ -170,14 +170,22 @@ onMounted(async () => {
   setupMediaSession()
   addEventListener('keydown', onKey)
   startLoop()
+  // phones: the page's own animation runs at ≤ 60 fps (see setFrameCap); desktop: every frame
+  watch(() => layout.mobile, m => setFrameCap(m ? 60 : 0), { immediate: true })
+  calmDisplayWhenIdle()
   // quality tier changes → canvas size / pixel density follow
   watch(tier, updateLayout)
   onFrame(c => {
     // real frame times while music plays on screen → "auto" visual quality
     if (c.playing && !layout.covered && !document.hidden) sampleFrame(c.dt * 1000)
-    // film grain: a new random offset every 2nd frame (~30 fps, like real film). It moves the layer with a transform,
-    // which the compositor does on its own — no repaint of the full-screen noise every frame
-    if (grain.value && (grainTick++ & 1) === 0) grain.value.style.transform = `translate3d(${-((Math.random() * 256) | 0)}px, ${-((Math.random() * 256) | 0)}px, 0)`
+    // film grain: a new random offset 24 times a second, like real film — by time, not by frame, so a 120 Hz phone
+    // doesn't re-composite the full-screen layer 60 times a second. It moves the layer with a transform, which the
+    // compositor does on its own — no repaint of the full-screen noise
+    grainT += c.dt
+    if (grain.value && grainT >= 1 / 24) {
+      grainT = 0
+      grain.value.style.transform = `translate3d(${-((Math.random() * 256) | 0)}px, ${-((Math.random() * 256) | 0)}px, 0)`
+    }
   })
   // your saved library + playlists come back where you left them; otherwise the deck starts empty
   status.loading = true; status.stage = 'restoring library'

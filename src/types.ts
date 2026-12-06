@@ -39,7 +39,10 @@ export interface Analysis {
   engine: Engine
 }
 
-export type WorkerIn = { mono: Float32Array; fs: number; engine: Engine }
+export type WorkerIn =
+  | { mono: Float32Array; fs: number; engine: Engine }
+  /** notes / tempo / booms already found (natively on Android): only build the phrases */
+  | { notes: Note[]; bpm?: number; booms: Analysis['booms']; engine: Engine }
 export type WorkerOut =
   | { type: 'progress'; p: number; stage: string }
   | { type: 'done'; result: Analysis }

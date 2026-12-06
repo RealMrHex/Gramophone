@@ -35,7 +35,7 @@ export interface StoredState {
   muted?: boolean
 }
 
-const DB = 'gramophone', VERSION = 2
+const DB = 'gramophone', VERSION = 3
 let dbp: Promise<IDBDatabase | null> | null = null
 let onBlocked: (() => void) | null = null
 /** called if storage is waiting for another (older) Gramophone tab to close */
@@ -52,6 +52,8 @@ function db(): Promise<IDBDatabase | null> {
           if (!d.objectStoreNames.contains('state')) d.createObjectStore('state')
           // v2: downloaded audio of link tracks, kept apart from the track list so the list loads fast
           if (!d.objectStoreNames.contains('audio')) d.createObjectStore('audio')
+          // v3: finished melody / beat analyses, so a song is analysed once — not again every launch or revisit
+          if (!d.objectStoreNames.contains('analyses')) d.createObjectStore('analyses')
         }
         req.onsuccess = () => {
           const d = req.result
@@ -91,6 +93,15 @@ export const saveState = (st: StoredState) => tx('state', 'readwrite', s => { s.
 export const saveAudio = (id: number, blob: Blob) => tx('audio', 'readwrite', s => s.put(blob, id)).then(r => r !== null)
 export const loadAudio = (id: number) => tx<Blob>('audio', 'readonly', s => s.get(id))
 export const deleteAudio = (id: number) => tx('audio', 'readwrite', s => { s.delete(id) })
+
+/**
+ * A finished analysis. `sig` says which file and which analysis code produced it (a changed file, or a new analysis
+ * version, makes it stale); `fs` / `length` describe the decoded signal (the backspin reads slices of it).
+ */
+export interface StoredAnalysis<A = unknown> { sig: string; analysis: A; fs?: number; length?: number }
+export const saveAnalysis = (id: number, a: StoredAnalysis) => tx('analyses', 'readwrite', s => { s.put(a, id) })
+export const loadAnalysis = <A>(id: number) => tx<StoredAnalysis<A>>('analyses', 'readonly', s => s.get(id))
+export const deleteAnalysis = (id: number) => tx('analyses', 'readwrite', s => { s.delete(id) })
 
 export async function loadAll(): Promise<{ tracks: StoredTrack[]; state: StoredState | null }> {
   const [tracks, state] = await Promise.all([

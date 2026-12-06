@@ -43,6 +43,12 @@ import java.io.ByteArrayOutputStream;
     }
 )
 public class MusicLibraryPlugin extends Plugin {
+    /** cover thumbnails decode here, a few at a time, instead of queueing behind every other plugin call */
+    private final java.util.concurrent.ExecutorService art = java.util.concurrent.Executors.newFixedThreadPool(3, r -> {
+        Thread t = new Thread(r, "gramophone-artwork");
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        return t;
+    });
 
     private String alias() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ? "audio" : "storage";
@@ -226,7 +232,7 @@ public class MusicLibraryPlugin extends Plugin {
             call.reject("uri is required");
             return;
         }
-        getBridge().execute(() -> {
+        art.execute(() -> {
             JSObject r = new JSObject();
             try {
                 Bitmap bmp = null;

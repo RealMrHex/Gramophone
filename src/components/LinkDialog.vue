@@ -120,8 +120,11 @@ footer button:focus-visible { outline: 2px solid rgba(255, 155, 128, .6); outlin
 .primary:hover { background: #fff; }
 .primary:disabled { opacity: .35; pointer-events: none; }
 /* phones: a sheet from the bottom, bigger targets, 16px text so iOS doesn't zoom */
-.ld-wrap.mobile { place-items: end stretch; padding: 0; }
-.mobile .ld { width: 100%; border-radius: 22px 22px 0 0; padding: 20px 18px calc(18px + env(safe-area-inset-bottom, 0px)); }
+.ld-wrap.mobile { place-items: end stretch; padding: 0;
+  /* no frosted backdrop on phones: blurring the whole screen over the turning record costs the GPU a full-screen
+     blur every frame (the record stalls and the sheet stutters on mid-range phones); a darker scrim reads the same */
+  backdrop-filter: none; background: rgba(5, 4, 5, .72); }
+.mobile .ld { /* opaque: nothing under it needs blending each frame */ background: linear-gradient(180deg, #221d20, #141113); width: 100%; border-radius: 22px 22px 0 0; padding: 20px 18px calc(18px + env(safe-area-inset-bottom, 0px)); }
 .mobile textarea { font-size: 16px; height: 130px; }
 .mobile footer button { height: 44px; }
 .ld-enter-active, .ld-leave-active { transition: opacity .22s; }

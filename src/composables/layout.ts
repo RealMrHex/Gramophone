@@ -10,7 +10,7 @@ export const layout = reactive({
   mobile: false,
   /** height of the record canvas: the full window on desktop, only the deck band on phones (fewer pixels to paint) */
   stageH: 800,
-  /** phones: the player sheet covers the stage, so the record / lanes stop animating until it closes */
+  /** phones: the player sheet (or a settings / link sheet) covers the stage: the record slows down, lanes pause */
   covered: false,
   /** permanent playlist sidebar on the right (0 on mobile) */
   side: 340,

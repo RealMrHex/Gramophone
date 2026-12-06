@@ -8,6 +8,14 @@ const post = (m: WorkerOut) => (self as unknown as Worker).postMessage(m)
 
 self.onmessage = (ev: MessageEvent<WorkerIn>) => {
   try {
+    if ('notes' in ev.data) {
+      post({ type: 'progress', p: 1, stage: 'finding hooks' })
+      const { notes, bpm, booms, engine } = ev.data
+      const result = buildPhrases(notes, engine, bpm)
+      result.booms = booms
+      post({ type: 'done', result })
+      return
+    }
     const { mono, fs, engine } = ev.data
     const stage = engine === 'mix' ? 'tracking melody' : 'tracking pitch'
     const progress = (p: number) => post({ type: 'progress', p, stage })

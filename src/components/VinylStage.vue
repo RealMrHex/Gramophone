@@ -23,9 +23,7 @@ const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v))
 // arm pivot in record-radius units, relative to the record centre (measured off the reference)
 const PIV = { x: 0.61, y: -1.01 }
 
-const MBLUR = [[-2, 0.18], [-1, 0.3], [1, 0.3], [2, 0.18]] as const
-const MBLUR_LITE = [[-1, 0.34], [1, 0.34]] as const
-let frameNo = 0, skipped = 0
+let skipped = 0
 const st = { angle: 0, speed: 0, kick: 0, flash: 0, time: 0, punchTo: 0, energy: 0, glow: 0, hook: 0, hookTo: 0, light: 0, cam: 0, camV: 0, camTo: 0, lastCam: -99, vig: 0, vigTo: 0 }
 if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__stage = st
 
@@ -153,12 +151,16 @@ function drawGlow(c: typeof clock) {
 function draw(c: typeof clock) {
   if (!ctx || !arm || !pivot) return
   const { W, R, cx, cy, DPR } = layout
-  // phones: the open player sheet hides the deck — don't spend the GPU on it
-  if (layout.covered) return
-  // battery saver: draw every other frame (30 fps); time keeps flowing so the spin stays right
+  // frame cap; time keeps flowing so the spin stays right. Phones: ~60 fps — on a 120 Hz screen every redraw of
+  // the record is a full GPU pass, and doubling them buys nothing you can see on a spinning disc but costs about a
+  // third of a mid-range GPU (measured on a Galaxy A54). Battery saver, or the player sheet open over the deck (only
+  // the top of the record shows above it, dimmed): ~30 fps — it keeps turning, but the sheet gets the GPU.
+  // Desktop: every frame.
   const saver = tier.value === 'saver'
-  if (saver && (frameNo++ & 1)) { skipped += c.dt; return }
-  const dt = c.dt + skipped
+  const minDt = saver || layout.covered ? 1 / 40 : layout.mobile ? 1 / 75 : 0
+  skipped += c.dt
+  if (skipped < minDt) return
+  const dt = skipped
   skipped = 0
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0)
   ctx.clearRect(0, 0, W, layout.stageH)
@@ -224,15 +226,8 @@ function draw(c: typeof clock) {
   } else swap.prev = null
   const inA = swap.prev ? se : 1, inS = swap.prev ? 0.97 + 0.03 * se : 1
   if (vinyl) {
-    const blur = Math.min(0.05, Math.abs(st.speed) * 0.022)
-    if (blur > 0.002) {
-      // rotational motion blur: ghost passes trailing the sharp one
-      // (phones: two ghost passes instead of four)
-      for (const [o, al] of saver ? [] : layout.mobile || tier.value === 'balanced' ? MBLUR_LITE : MBLUR) {
-        ctx.save(); ctx.translate(cx, cy); ctx.rotate(st.angle + o * blur * 0.5); ctx.scale(inS, inS); ctx.globalAlpha = al * inA
-        ctx.drawImage(vinyl, -R, -R, R * 2, R * 2); ctx.restore()
-      }
-    }
+    // (no motion-blur ghost passes: they were drawn under the sharp record, which is an opaque disc — a rotated copy
+    // of a circle is the same circle, so they never showed, and cost two to four extra record-sized draws a frame)
     ctx.save(); ctx.translate(cx, cy); ctx.rotate(st.angle); ctx.scale(inS, inS); ctx.globalAlpha = inA
     ctx.drawImage(vinyl, -R, -R, R * 2, R * 2)
     ctx.restore()

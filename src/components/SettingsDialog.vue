@@ -161,8 +161,11 @@ h3 { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: .12em; 
 .about .heart { font-family: ui-sans-serif, system-ui, sans-serif; }
 .about .lic { color: #6f676a; }
 /* phones: a sheet from the bottom with big targets */
-.sd-wrap.mobile { place-items: end stretch; padding: 0; }
-.mobile .sd { width: 100%; max-height: calc(100vh - 40px); max-height: calc(100dvh - 24px); border-radius: 22px 22px 0 0; }
+.sd-wrap.mobile { place-items: end stretch; padding: 0;
+  /* no frosted backdrop on phones: blurring the whole screen over the turning record costs the GPU a full-screen
+     blur every frame (the record stalls and the sheet stutters on mid-range phones); a darker scrim reads the same */
+  backdrop-filter: none; background: rgba(5, 4, 5, .72); }
+.mobile .sd { /* opaque: nothing under it needs blending each frame */ background: linear-gradient(180deg, #221d20, #141113); width: 100%; max-height: calc(100vh - 40px); max-height: calc(100dvh - 24px); border-radius: 22px 22px 0 0; }
 .mobile .scroll { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
 .mobile .btn { height: 44px; }
 .sd-enter-active, .sd-leave-active { transition: opacity .22s; }

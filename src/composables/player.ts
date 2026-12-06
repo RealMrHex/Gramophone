@@ -113,10 +113,16 @@ const spinShape = (k: number) => {
 const spinTravel = (k: number) => 1 - Math.pow(1 - Math.min(1, Math.max(0, k)), 2.6)
 const SPIN_PEAK = 2.6
 
-// decoded mono PCM of the current track, used to synthesise the backspin sound from the real music
-let pcm: { mono: Float32Array; fs: number } | null = null
-/** the decoded song, for the reversed backspin sound (null when analysis is off: the backspin is then silent) */
-export const setPcm = (mono: Float32Array | null, fs = 44100) => { pcm = mono ? { mono, fs } : null }
+/**
+ * The decoded mono song, used to synthesise the backspin sound from the real music: the whole signal in memory
+ * (web), or a reader for slices of it (Android, where the native analysis keeps it in a file).
+ */
+export type PcmSource =
+  | { mono: Float32Array; fs: number }
+  | { read: (from: number, count: number) => Promise<Float32Array>; fs: number; length: number }
+let pcm: PcmSource | null = null
+/** null when analysis is off (or not done yet): the backspin is then silent */
+export const setPcm = (src: PcmSource | null) => { pcm = src }
 let sfx: { stop: () => void } | null = null
 
 const syncState = () => { playing.value = deck.want }
@@ -126,10 +132,11 @@ audio.addEventListener('ended', () => { deck.want = false; deck.phase = 'return'
 
 const posR = (t: number) => grooveR(audio.duration ? t / audio.duration : 0)
 
-export function loadSource(blob: Blob) {
+/** a stored file (blob) or a same-origin URL the element streams from (a song on the phone) */
+export function loadSource(src: Blob | string) {
   audio.pause()
   if (audio.src.startsWith('blob:')) URL.revokeObjectURL(audio.src)
-  audio.src = URL.createObjectURL(blob)
+  audio.src = typeof src === 'string' ? src : URL.createObjectURL(src)
   audio.currentTime = 0
   deck.want = false
   deck.phase = 'return'
@@ -267,18 +274,29 @@ function startRewind(from: number, to: number, jump: number) {
  * platter (so pitch starts high and glides down as it stops), lightly band-limited, with a very faint
  * friction layer. Level sits a little under the music so it reads as part of the record, not an effect on top.
  */
-function playBackspin(from: number, dur: number) {
+function playBackspin(from: number, dur: number): { stop: () => void } | null {
   if (!actx || !pcm) return null
-  const { mono, fs } = pcm
+  const src = pcm, fs = src.fs
+  const need = SPIN_PEAK * dur / 2.6 + 0.15 // seconds of source audio the curve consumes (≈ ∫rate dt)
+  const total = 'mono' in src ? src.mono.length : src.length
+  const s1 = Math.min(total, Math.floor(from * fs)), s0 = Math.max(0, s1 - Math.floor(need * fs))
+  if (s1 - s0 < fs * 0.1) return null
+  if ('mono' in src) return spinSound(src.mono.subarray(s0, s1), fs, dur)
+  // the slice comes from the native side (a few ms): the platter starts now, the sound the moment it arrives
+  let stopped = false, inner: { stop: () => void } | null = null
+  src.read(s0, s1 - s0).then(seg => { if (!stopped && seg.length) inner = spinSound(seg, fs, dur) }).catch(() => {})
+  return { stop: () => { stopped = true; inner?.stop() } }
+}
+
+/** the backspin graph for `seg` (the music just behind the needle, played reversed) */
+function spinSound(seg: Float32Array, fs: number, dur: number) {
+  if (!actx) return null
   const now = actx.currentTime
   const N = 48
   const rate = new Float32Array(N).map((_, i) => Math.max(0.06, SPIN_PEAK * spinShape((i + 0.5) / N)))
-  const need = SPIN_PEAK * dur / 2.6 + 0.15 // seconds of source audio the curve consumes (≈ ∫rate dt)
-  const s1 = Math.min(mono.length, Math.floor(from * fs)), s0 = Math.max(0, s1 - Math.floor(need * fs))
-  if (s1 - s0 < fs * 0.1) return null
-  const buf = actx.createBuffer(1, s1 - s0, fs)
+  const buf = actx.createBuffer(1, seg.length, fs)
   const ch = buf.getChannelData(0)
-  for (let i = 0; i < ch.length; i++) ch[i] = mono[s1 - 1 - i]
+  for (let i = 0; i < ch.length; i++) ch[i] = seg[seg.length - 1 - i]
   const src = actx.createBufferSource(); src.buffer = buf
   src.playbackRate.setValueCurveAtTime(rate, now, dur)
   const hp = actx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 90
@@ -389,12 +407,23 @@ function updateDeck(dt: number) {
 
 let started = false
 let bassAvg = 0
+/**
+ * Phones: run the whole frame loop (record, lanes, seek bar, grain) at most ~60 times a second. On a 120 Hz screen each
+ * frame the page draws costs a mid-range phone ~9–12 ms of main-thread work (measured, Galaxy A54-class CPU), more
+ * than a 120 Hz frame lasts — and a frame the page doesn't touch costs next to nothing, so sheet slides and list
+ * scrolling (run by the compositor) get every other frame to themselves. 0 = every frame (desktop).
+ */
+let minFrameMs = 0
+export function setFrameCap(fps: number) { minFrameMs = fps > 0 ? 1000 / fps * 0.6 : 0 }
+
 export function startLoop() {
   if (started) return
   started = true
   let last = performance.now()
   const frame = (now: number) => {
     requestAnimationFrame(frame)
+    // 120 Hz → every other frame; 90 Hz and 60 Hz screens keep every frame (the threshold sits between)
+    if (minFrameMs && now - last < minFrameMs) return
     lastFrameAt = performance.now()
     const dt = Math.min(0.1, (now - last) / 1000)
     last = now

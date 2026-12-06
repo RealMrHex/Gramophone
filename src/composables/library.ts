@@ -4,26 +4,28 @@
  *  - tracks live once in a library (by id); playlists are ordered lists of track ids
  *  - one playlist is *viewed* in the sidebar, one is *playing* (they can differ)
  *  - playback order follows the playing playlist, optionally shuffled; repeat off / all / one
+ *  - a track starts playing as soon as its audio can be read (phone songs stream straight from the file); the
+ *    melody / beat analysis runs alongside and the note lanes appear when it's done
  *  - the previous and next tracks are decoded + analysed in the background (prefetch cache),
- *    so skipping is instant
+ *    so skipping to them shows their lanes at once
  *  - everything (tracks, playlists, position, modes, volume) persists in IndexedDB
  */
 import { computed, markRaw, reactive, watch } from 'vue'
-import { analyze, decodeToMono } from '../audio/analyze'
+import { analyze, analyzeFound, decodeToMono } from '../audio/analyze'
 import { readTags } from '../audio/cover'
 import { NAMES } from '../audio/music'
 import { lookFromCover, type RecordLook } from '../render/palette'
 import { buildVinyl } from '../render/vinyl'
 import { hashStr } from '../render/rand'
-import type { Analysis } from '../types'
+import type { Analysis, Note } from '../types'
 import { analysis, look, meta, resetActive, vinylTex } from './store'
-import { audio, fadeOut, loadSource, play, playing, seek, setPcm, setVolume, unloadSource } from './player'
-import { deleteAudio, deleteTrack, loadAll, loadAudio, saveAudio, saveState, saveTrack, saveTracks, whenStorageBlocked, type StoredState, type StoredTrack } from './persist'
+import { audio, fadeOut, loadSource, play, playing, seek, setPcm, setVolume, unloadSource, type PcmSource } from './player'
+import { deleteAnalysis, deleteAudio, deleteTrack, loadAll, loadAnalysis, loadAudio, saveAnalysis, saveAudio, saveState, saveTrack, saveTracks, whenStorageBlocked, type StoredState, type StoredTrack } from './persist'
 whenStorageBlocked(() => { status.stage = 'close other Gramophone tabs to update'; status.message = 'Gramophone was updated — close its other open tabs to finish.' })
 import { logEvent, lastScan } from './diagLog'
 import { AUDIO_RE } from './files'
 import { settings } from './settings'
-import { deviceArtwork, deviceSrc, isDeviceUrl, isNative, musicAccess, requestMusicAccess, scanDevice } from './native'
+import { analyzeOnDevice, deviceArtwork, devicePcm, prioritizeDeviceAnalysis, deviceSrc, isCancelled, isDeviceUrl, isNative, keepDeviceAnalyses, musicAccess, onSystemVolume, requestMusicAccess, scanDevice, setSystemVolume, systemVolume } from './native'
 import { checkAudioResponse, download, expandPlaylist, extractUrls, fetchSoon, fileKey, hostOf, isOffline, isPlaylistUrl, LinkError, reasonOf, titleFromUrl, urlKey } from './links'
 
 export interface Track {
@@ -58,7 +60,8 @@ export const lib = reactive({
   volume: 1,
   muted: false,
 })
-export const status = reactive({ loading: false, progress: 0, stage: '', message: '' })
+/** loading: nothing to play yet (reading / downloading) · analyzing: playing, melody analysis still running */
+export const status = reactive({ loading: false, analyzing: false, progress: 0, stage: '', message: '' })
 /** UI flags shared between components */
 export const ui = reactive({ linkDialog: false, settings: false })
 // messages fade out on their own
@@ -124,38 +127,79 @@ function neighbour(dir: 1 | -1): number | null {
 export const hasNext = computed(() => { void lib.currentId; void lib.repeat; void lib.shuffle; void lib.playlists; return neighbour(1) != null })
 
 // ───────────────────────────── prefetch cache ─────────────────────────────
-interface Prepared { pcm: { mono: Float32Array; fs: number } | null; analysis: Analysis | null; look: RecordLook | null; vinyl: HTMLCanvasElement }
+interface Prepared { pcm: PcmSource | null; analysis: Analysis | null; look: RecordLook | null; vinyl: HTMLCanvasElement }
 /** wait for an idle moment so background work never lands in the middle of an animation frame */
 const idle = () => new Promise<void>(r => ('requestIdleCallback' in window ? requestIdleCallback(() => r(), { timeout: 600 }) : setTimeout(r, 16)))
 const cache = new Map<number, Prepared>()
 const inflight = new Map<number, Promise<Prepared>>()
 const progressTo = new Map<number, (p: number, stage: string) => void>()
 
-function prepare(t: Track): Promise<Prepared> {
+/** the record for a track — colours from its cover + the texture — kept per cover so it is built once */
+interface Dressed { cover: Blob | null; look: RecordLook | null; vinyl: HTMLCanvasElement }
+const dressed = new Map<number, Dressed>()
+/** `now`: the track is going on the deck this moment, so don't wait for an idle gap */
+async function dress(t: Track, now = false): Promise<Dressed> {
+  const have = dressed.get(t.id)
+  if (have && have.cover === t.cover) return have
+  const cover = t.cover
+  const lk = cover ? await lookFromCover(cover) : null
+  if (!now) await idle()
+  const d = { cover, look: lk, vinyl: buildVinyl(t.title, 0, 1024, lk) }
+  dressed.set(t.id, d)
+  return d
+}
+
+/**
+ * Bump when the analysis itself changes (melody / tempo / phrase code), so stored results are redone. A stored
+ * analysis also names the file it came from: a different file under the same track is analysed again.
+ */
+const ANALYSIS_VERSION = 1
+const analysisSig = (t: Track) => `${ANALYSIS_VERSION}|${t.key ?? t.url ?? ''}|${t.duration ?? ''}`
+
+/**
+ * The deck's needs for a track: its sound for the backspin, the analysis, the record's look.
+ * `background`: a look-ahead (the next song while this one plays) — on the phone it runs on 2 cores instead of all of
+ * them: it has minutes to finish, and every core flat out is what heats a phone up.
+ */
+function prepare(t: Track, background = false): Promise<Prepared> {
   const hit = cache.get(t.id)
   if (hit) return Promise.resolve(hit)
   const running = inflight.get(t.id)
-  if (running) return running
+  if (running) {
+    // the look-ahead became the song on the deck: let it have every core from here on
+    if (!background) prioritizeDeviceAnalysis(String(t.id))
+    return running
+  }
   const p = (async () => {
+    // analysed before (this launch or an earlier one): nothing to work out again
+    const stored = settings.analysis ? await fromStore(t) : null
+    if (stored) return stored
+    // Android, a song on the phone: analysed natively, straight from the file
+    if (settings.analysis && isNative && isDeviceUrl(t.url)) {
+      try { return await prepareOnDevice(t, background) } catch (e) {
+        if (isCancelled(e)) throw e
+        // a format Android can't decode, or too little memory: the web analysis below is the fallback
+        logEvent('native-analysis-failed', reasonOf(e))
+      }
+    }
     const blob = await sourceOf(t)
     // links / device songs arrive without a cover: take it from the file's own tags now that we have the file
     if (!t.cover) {
       const tags = await readTags(blob).catch(() => null)
       if (tags?.cover) { t.cover = tags.cover; t.coverUrl = URL.createObjectURL(tags.cover); persistTrack(t) }
     }
-    const lk = t.cover ? await lookFromCover(t.cover) : null
     // analysis off (Settings): no full decode, no melody / tempo work — just the record and the sound
     if (!settings.analysis) {
-      await idle()
-      const prep: Prepared = { pcm: null, analysis: null, look: lk, vinyl: buildVinyl(t.title, 0, 1024, lk) }
+      const d = await dress(t)
+      const prep: Prepared = { pcm: null, analysis: null, look: d.look, vinyl: d.vinyl }
       cache.set(t.id, prep)
       return prep
     }
     const pcm = await decodeToMono(blob)
     const res = await analyze(pcm.mono, pcm.fs, 'mix', (pr, s) => progressTo.get(t.id)?.(pr, s))
-    await idle()
-    const vinyl = buildVinyl(t.title, 0, 1024, lk)
-    const prep = { pcm: { mono: pcm.mono, fs: pcm.fs }, analysis: res, look: lk, vinyl }
+    void saveAnalysis(t.id, { sig: analysisSig(t), analysis: res })
+    const d = await dress(t)
+    const prep = { pcm: { mono: pcm.mono, fs: pcm.fs }, analysis: res, look: d.look, vinyl: d.vinyl }
     cache.set(t.id, prep)
     return prep
   })()
@@ -163,19 +207,70 @@ function prepare(t: Track): Promise<Prepared> {
   p.finally(() => inflight.delete(t.id)).catch(() => {})
   return p
 }
+/**
+ * Native analysis of a song on the phone: Android decodes the file and finds notes / tempo / booms on every core;
+ * the phrases / hooks / key are built by the same JS as on the web. Nothing of the file crosses into the WebView
+ * except, later, the half second of decoded audio a backspin plays.
+ */
+/** a stored analysis of this exact file, made ready for the deck (null: none, or it's from another file / version) */
+async function fromStore(t: Track): Promise<Prepared | null> {
+  const st = await loadAnalysis<Analysis>(t.id)
+  if (!st || st.sig !== analysisSig(t)) return null
+  let pcm: PcmSource | null
+  if (isNative && isDeviceUrl(t.url) && st.fs && st.length) {
+    // the backspin reads its half second natively: from the kept decode, or decoded on the spot from the file
+    const key = String(t.id), uri = contentUriOf(t.url!)
+    pcm = { read: (from, count) => devicePcm(key, from, count, uri), fs: st.fs, length: st.length }
+  } else {
+    // web: the backspin needs the decoded signal (a decode only — the analysis is the expensive part)
+    const d = await decodeToMono(await sourceOf(t)).catch(() => null)
+    pcm = d ? { mono: d.mono, fs: d.fs } : null
+  }
+  const d = await dress(t)
+  const prep: Prepared = { pcm, analysis: st.analysis, look: d.look, vinyl: d.vinyl }
+  cache.set(t.id, prep)
+  return prep
+}
+
+async function prepareOnDevice(t: Track, background = false): Promise<Prepared> {
+  const key = String(t.id), uri = contentUriOf(t.url!)
+  const report = (p: number, s: string) => progressTo.get(t.id)?.(p, s)
+  // the cover comes from Android's own thumbnail (the web path reads it from the file's tags)
+  if (!t.cover) {
+    const art = await deviceArtwork(uri)
+    if (art && !t.cover) { t.cover = art; t.coverUrl = URL.createObjectURL(art); persistTrack(t) }
+  }
+  const na = await analyzeOnDevice(key, uri, report, background)
+  const notes: Note[] = []
+  for (let i = 0; i < na.notes.length; i += 3) notes.push({ midi: na.notes[i], t0: na.notes[i + 1], t1: na.notes[i + 2] })
+  const booms: { t: number; s: number }[] = []
+  for (let i = 0; i < na.booms.length; i += 2) booms.push({ t: na.booms[i], s: na.booms[i + 1] })
+  const bpm = na.tempo && na.tempo.confidence > 1.15 ? na.tempo.bpm : undefined
+  const res = await analyzeFound(notes, booms, bpm, report)
+  logEvent('native-analysis', `${na.ms.decode}+${na.ms.melody}+${na.ms.rhythm} ms`, { seconds: Math.round(na.length / na.fs), background })
+  void saveAnalysis(t.id, { sig: analysisSig(t), analysis: res, fs: na.fs, length: na.length })
+  const d = await dress(t)
+  const prep: Prepared = { pcm: { read: (from, count) => devicePcm(key, from, count, uri), fs: na.fs, length: na.length }, analysis: res, look: d.look, vinyl: d.vinyl }
+  cache.set(t.id, prep)
+  return prep
+}
 /** keep only the current track and its two neighbours decoded (≈ 30 MB each for a 5-minute song) */
 function trimCache() {
   const keep = new Set([lib.currentId, neighbour(1), neighbour(-1)])
   for (const id of cache.keys()) if (!keep.has(id)) cache.delete(id)
+  for (const id of dressed.keys()) if (!keep.has(id)) dressed.delete(id)
   // streamed link audio is only held for the deck and its neighbours
   for (const t of Object.values(lib.tracks)) if (t.url && t.blob && !keep.has(t.id) && !inflight.has(t.id)) t.blob = null
 }
+/**
+ * Get the next song ready while this one plays (only the next one: going back is rare, and each look-ahead is a full
+ * analysis — doing both neighbours on every song change kept a phone's cores busy, and hot, most of the time).
+ */
 async function prefetchNeighbours() {
-  for (const id of [neighbour(1), neighbour(-1)]) {
-    const t = id != null ? lib.tracks[id] : null
-    // a neighbour that can't be fetched/decoded gets flagged now, so playback skips straight past it
-    if (t) await prepare(t).catch(e => { if (isOffline(e)) unreachable.add(t.id); else markFailed(t, reasonOf(e)) })
-  }
+  const id = neighbour(1)
+  const t = id != null ? lib.tracks[id] : null
+  // a next song that can't be fetched/decoded gets flagged now, so playback skips straight past it
+  if (t) await prepare(t, true).catch(e => { if (isCancelled(e)) return; if (isOffline(e)) unreachable.add(t.id); else markFailed(t, reasonOf(e)) })
   trimCache()
 }
 /** the audio for a track: the stored file, or the link downloaded (with progress) */
@@ -193,7 +288,7 @@ function sourceOf(t: Track): Promise<Blob> {
       if (kept) { t.blob = markRaw(kept); return kept }
       t.cached = false
     }
-    const b = await download(t.url!, f => progressTo.get(t.id)?.(f * 0.25, 'downloading'))
+    const b = await download(t.url!, f => progressTo.get(t.id)?.(f * 0.25, remote ? 'downloading' : 'reading'))
     t.blob = markRaw(b)
     // keep it for offline listening (device songs are local already)
     if (remote && await saveAudio(t.id, b)) { t.cached = true; persistTrack(t) }
@@ -222,6 +317,36 @@ export function retryTrack(id: number) {
 }
 
 // ───────────────────────────── loading onto the deck ─────────────────────────────
+/**
+ * Melody, beat, key and hooks for the track that is already playing; the lanes and lights switch on when they're
+ * ready. A failure here never stops the music — the song simply plays without lanes.
+ */
+async function analyzeOnDeck(t: Track, token: number) {
+  try {
+    const prep = await prepare(t)
+    if (token !== loadToken) return
+    // the file's own tags may have brought a cover the record didn't have yet
+    if (prep.vinyl !== vinylTex.value) { look.value = prep.look; vinylTex.value = prep.vinyl }
+    showPrepared(prep)
+  } catch (e) {
+    if (token !== loadToken || isCancelled(e)) return
+    logEvent('analysis-failed', reasonOf(e))
+    // the element couldn't play it either: the 'error' listener flags it and moves on
+    if (!audio.error) status.message = 'Couldn’t read the melody of this track — it plays without the lanes.'
+  } finally {
+    progressTo.delete(t.id)
+    if (token === loadToken) status.analyzing = false
+  }
+  // get the neighbours ready a little later, not while the arm is cueing and the record is spinning up
+  setTimeout(() => { if (token === loadToken) void prefetchNeighbours() }, 5000)
+}
+/** the analysis of the track on the deck, once it's ready */
+function showPrepared(prep: Prepared) {
+  setPcm(prep.pcm)
+  analysis.value = prep.analysis
+  meta.hue = hueFor(meta.title, prep.analysis?.specs?.key)
+  if (prep.analysis && !prep.analysis.notes.length) status.message = 'No clear melody found in this track.'
+}
 async function load(trackId: number, autoplay: boolean) {
   const t = lib.tracks[trackId]
   if (!t) return
@@ -231,32 +356,36 @@ async function load(trackId: number, autoplay: boolean) {
   if (token !== loadToken) return
   lib.currentId = trackId
   persistState()
-  analysis.value = null; resetActive()
+  analysis.value = null; setPcm(null); resetActive()
   meta.title = t.title
   meta.subtitle = t.artist ? `now spinning · ${t.artist}` : 'now spinning'
   status.message = ''
-  const ready = cache.has(t.id)
-  if (!ready) { status.loading = true; status.stage = 'reading'; status.progress = 0 }
+  const hit = cache.get(t.id)
+  status.analyzing = false
+  // native analyses of songs that are no longer near the deck (skipped past) stop, so this one starts at once
+  keepDeviceAnalyses([trackId, neighbour(1), neighbour(-1)].filter(id => id != null).map(String))
+  if (!hit) { status.loading = true; status.stage = 'reading'; status.progress = 0 }
   progressTo.set(t.id, (p, s) => { if (token === loadToken) { status.progress = p; status.stage = s } })
+  // the music starts as soon as there is something to play — it never waits for the melody analysis
   try {
-    // a link that still has to download: take the old record off first instead of leaving it spinning silently
-    if (!t.blob) { unloadSource(); status.stage = 'downloading' }
-    const blob = await sourceOf(t)
+    // a phone song streams straight from the file (a native player would do the same); a stored file plays from
+    // its blob; a link that still has to download takes the old record off first instead of leaving it spinning
+    const stream = !t.blob && isDeviceUrl(t.url)
+    if (!t.blob && !stream) { unloadSource(); status.stage = 'downloading' }
+    const src = stream ? t.url! : await sourceOf(t)
     if (token !== loadToken) return
-    loadSource(blob)
-    const prep = await prepare(t)
-    progressTo.delete(t.id)
+    loadSource(src)
+    const d = hit ?? await dress(t, true)
     if (token !== loadToken) return
-    look.value = prep.look
-    vinylTex.value = prep.vinyl
-    setPcm(prep.pcm?.mono ?? null, prep.pcm?.fs)
-    analysis.value = prep.analysis
-    meta.hue = hueFor(t.title, prep.analysis?.specs?.key)
-    resetActive()
-    if (prep.analysis && !prep.analysis.notes.length) status.message = 'No clear melody found in this track.'
+    look.value = d.look
+    vinylTex.value = d.vinyl
+    meta.hue = hueFor(t.title, hit?.analysis?.specs?.key)
     status.loading = false
+    if (hit) showPrepared(hit)
+    else if (settings.analysis) { status.analyzing = true; status.stage = 'tracking melody'; status.progress = 0 }
     if (autoplay) play()
-    // get the neighbours ready a little later, not while the arm is cueing and the record is spinning up
+    if (!hit) { void analyzeOnDeck(t, token); return }
+    progressTo.delete(t.id)
     setTimeout(() => { if (token === loadToken) void prefetchNeighbours() }, 5000)
   } catch (e) {
     if (token !== loadToken) return
@@ -279,7 +408,7 @@ async function load(trackId: number, autoplay: boolean) {
 /** the element itself gave up mid-play (corrupt data, stream cut): same treatment */
 audio.addEventListener('error', () => {
   const t = current.value
-  if (!t || !audio.currentSrc.startsWith('blob:') || status.loading) return
+  if (!t || !(audio.currentSrc.startsWith('blob:') || isDeviceUrl(audio.currentSrc)) || status.loading) return
   markFailed(t, 'playback stopped with an error')
   status.message = `Skipped “${t.title}” — ${t.failed}.`
   const nxt = neighbour(1)
@@ -329,6 +458,7 @@ function stopAndUnload() {
   analysis.value = null; look.value = null; vinylTex.value = null; resetActive()
   meta.title = 'Gramophone'; meta.subtitle = ''
   status.loading = false
+  status.analyzing = false
 }
 
 // ───────────────────────────── adding music ─────────────────────────────
@@ -685,6 +815,7 @@ function collectGarbage(candidates: number[]) {
     unreachable.delete(id)
     void deleteTrack(id)
     void deleteAudio(id)
+    void deleteAnalysis(id)
   }
 }
 
@@ -693,7 +824,22 @@ export function toggleShuffle() { lib.shuffle = !lib.shuffle; rebuildOrder(); pe
 export function cycleRepeat() { lib.repeat = lib.repeat === 'off' ? 'all' : lib.repeat === 'all' ? 'one' : 'off'; persistState(); void prefetchNeighbours() }
 export function setVol(v: number) { lib.volume = Math.min(1, Math.max(0, v)); lib.muted = lib.volume === 0 ? lib.muted : false; applyVolume(); persistState() }
 export function toggleMute() { lib.muted = !lib.muted; applyVolume(); persistState() }
-const applyVolume = () => setVolume(lib.muted ? 0 : lib.volume)
+/** > 0 on Android: the slider is the phone's media volume (one step of it), so it matches the volume buttons */
+let sysStep = 0
+function applyVolume() {
+  if (!sysStep) { setVolume(lib.muted ? 0 : lib.volume); return }
+  setVolume(lib.muted ? 0 : 1) // mute stays in the app; the level is the phone's
+  if (!lib.muted) void setSystemVolume(lib.volume).catch(() => {})
+}
+/** the volume buttons / system panel moved the media volume: follow it (and, like Android, a press unmutes) */
+function followSystemVolume(v: number, step: number) {
+  sysStep = step
+  if (Math.abs(v - lib.volume) < step / 2) return // our own change, or the slider is mid-drag between steps
+  lib.volume = v
+  if (v > 0 && lib.muted) lib.muted = false
+  setVolume(lib.muted ? 0 : 1)
+  persistState()
+}
 
 export const totalDuration = computed(() => viewTracks.value.reduce((a, t) => a + (t.duration ?? 0), 0))
 
@@ -720,13 +866,19 @@ const artQueue: number[] = [], artTried = new Set<number>()
 let artBusy = 0
 export function ensureArtwork(id: number) {
   const t = lib.tracks[id]
-  if (!t || t.cover || !isDeviceUrl(t.url) || artTried.has(id)) return
+  if (!t || t.cover || !isDeviceUrl(t.url)) return
+  if (artTried.has(id)) {
+    // still waiting: move it to the front (the queue serves the newest request first — what's on screen now)
+    const at = artQueue.indexOf(id)
+    if (at >= 0 && at !== artQueue.length - 1) { artQueue.splice(at, 1); artQueue.push(id) }
+    return
+  }
   artTried.add(id)
   artQueue.push(id)
   void pumpArt()
 }
 async function pumpArt() {
-  while (artBusy < 2 && artQueue.length) {
+  while (artBusy < 4 && artQueue.length) {
     const id = artQueue.pop()!
     artBusy++
     try {
@@ -766,7 +918,10 @@ export async function restoreLibrary(): Promise<boolean> {
   lib.viewId = plById(st?.viewId ?? -1)?.id ?? lib.playlists[0].id
   lib.playingId = plById(st?.playingId ?? -1)?.id ?? lib.viewId
   lib.shuffle = !!st?.shuffle; lib.repeat = st?.repeat ?? 'off'
-  lib.volume = st?.volume ?? 1; lib.muted = !!st?.muted
+  lib.muted = !!st?.muted
+  const sys = await systemVolume()
+  if (sys) { sysStep = sys.step; lib.volume = sys.v; onSystemVolume(followSystemVolume) }
+  else lib.volume = st?.volume ?? 1
   applyVolume()
   const cur = st?.currentId != null && lib.tracks[st.currentId] && !lib.tracks[st.currentId].failed ? st.currentId : null
   lib.currentId = cur
